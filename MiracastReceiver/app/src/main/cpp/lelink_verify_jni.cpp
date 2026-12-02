@@ -176,31 +176,46 @@ bool ensure_liblelink(JNIEnv *env, jobject context) {
     return true;
 }
 
-/** 填 30769C 前字段：Ed25519 identity@0..0x5f、peerPub@0x60、ourSalt@0x80。 */
+/**
+ * 填 30769C 前字段。
+ * 307BA0 验手机签用 +0x60=peer setup pub；对偶地 3078D4 的 304F5C a4=+0x40
+ * 应为手机已有的 our setup pub。priv64 由 2FF4B0(seed=ourPriv) 展开。
+ */
 void pack_session_pre_identity(
         uint8_t *session, size_t sessionLen,
-        const uint8_t * /*ourPriv*/, const uint8_t *peerPub, const uint8_t *ourSalt) {
+        const uint8_t *ourPriv, const uint8_t *peerPub, const uint8_t *ourSalt,
+        const uint8_t *ourPub) {
     std::memset(session, 0, sessionLen);
     if (sessionLen < 0x238) return;
     alignas(16) uint8_t seed[32];
-    // 与官方 303F50 同源：/dev/urandom；失败则用零种子（仅保不崩）。
-    FILE *ur = fopen("/dev/urandom", "rb");
-    if (ur != nullptr) {
-        fread(seed, 1, 32, ur);
-        fclose(ur);
+    if (ourPriv != nullptr) {
+        std::memcpy(seed, ourPriv, 32);
     } else {
-        std::memset(seed, 0, sizeof(seed));
+        FILE *ur = fopen("/dev/urandom", "rb");
+        if (ur != nullptr) {
+            fread(seed, 1, 32, ur);
+            fclose(ur);
+        } else {
+            std::memset(seed, 0, sizeof(seed));
+        }
     }
     auto keygen = reinterpret_cast<lelink_ed25519_keygen_fn>(
             thumb_addr(g_liblelink_base, LELINK_ED25519_KEYGEN_OFF));
-    // 2FF4B0(pub@+0x40, priv64@+0, seed) —— 与 307478 / 3163D4 一致
-    keygen(session + 0x40, session + 0x00, seed);
+    alignas(16) uint8_t edPubTmp[32];
+    // 2FF4B0(edPub, priv64@+0, seed=ourPriv)：priv 供 304F5C；a4 再盖成 ourPub
+    keygen(edPubTmp, session + 0x00, seed);
+    if (ourPub != nullptr) {
+        std::memcpy(session + 0x40, ourPub, 32);
+    } else {
+        std::memcpy(session + 0x40, edPubTmp, 32);
+    }
     std::memcpy(session + 0x60, peerPub, 32);
     if (ourSalt != nullptr) {
         std::memcpy(session + 0x80, ourSalt, 32);
     }
     *reinterpret_cast<uint32_t *>(session + 0x120) = 0u;
-    log_hex("ed25519_pub", session + 0x40, 32);
+    log_hex("sign_a4_ourPub", session + 0x40, 32);
+    log_hex("ed25519_from_seed", edPubTmp, 32);
 }
 
 void build_layout128(
@@ -289,12 +304,12 @@ static int extract_session_layout(void *session, uint8_t *out32) {
 }
 
 /** @return 1 = ready for 304f5c / 3078d4.
- *  proof64 = 手机 type4：identity_enc32‖peerPub32，作为 30769C 的 a2（写入 session+0xe0）。 */
+ *  proof64 = 手机 type4：前 32B→+0xe0，作为 30769C 的 a2。 */
 static int prepare_verify_session(
         uint8_t *session, size_t sessionLen, const uint8_t *ourPriv, const uint8_t *peerPub,
         const uint8_t *proof64, const uint8_t *peerSalt, const uint8_t *ourSalt,
         const uint8_t *ourPub, uint8_t *layout128) {
-    pack_session_pre_identity(session, sessionLen, ourPriv, peerPub, ourSalt);
+    pack_session_pre_identity(session, sessionLen, ourPriv, peerPub, ourSalt, ourPub);
     build_layout128(layout128, peerSalt, peerPub, ourSalt, ourPub);
     if (run_handshake_identity(session, const_cast<uint8_t *>(proof64),
                                const_cast<uint8_t *>(peerPub)) != 1) {
@@ -351,7 +366,8 @@ Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeSealVerifyType4(
         env->ReleaseByteArrayElements(ourPub, pOPub, JNI_ABORT);
         return nullptr;
     }
-    /* 保留 30769C 写入的 +0x100 IKM；a4=session+0x40 现为 Ed25519 pub。 */
+    std::memcpy(session + 0x100, pShared, 32);
+    *reinterpret_cast<uint32_t *>(session + 0x120) = 1u;
     dump_p0_session("pre_304f5c", session, reinterpret_cast<const uint8_t *>(pShared), layout);
 
     alignas(16) uint8_t plain64[64];
@@ -427,8 +443,11 @@ Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeVerifyType4Enc64(
                 layout) != 1) {
         return nullptr;
     }
-    /* 30769C 已写入 +0xc0(ephemeral pub) / +0x100(IKM=scalarmult(eph,proof[0:32])) / +0x120=1。
-     * 禁止再用 setup ECDH 覆盖 +0x100——那会让 3078D4 的 AES 密钥与手机侧不一致。 */
+    /* 30769C 写入 +0xc0/+0x100；发端 identity/签 CTR 用 setup ECDH（见 golden 笔记）。
+     * 覆盖 +0x100 为 shared，与手机用 setup shared 解密 M2 对齐。 */
+    std::memcpy(session + 0x100, sharedL, 32);
+    *reinterpret_cast<uint32_t *>(session + 0x120) = 1u;
+    *reinterpret_cast<uint32_t *>(session + 0x234) = 7u;
     dump_p0_session("pre_3078d4", session, sharedL, layout);
 
     /* shake_m2 type4 = 307884(session+0xc0 的 32B) ‖ 3078D4(enc64)。 */
