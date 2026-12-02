@@ -196,8 +196,10 @@ bool ensure_liblelink(JNIEnv *env, jobject context) {
 
 /**
  * 填 30769C 前字段。
- * 307BA0 验手机签用 +0x60=peer setup pub；对偶地 3078D4 的 304F5C a4=+0x40
- * 应为手机已有的 our setup pub。priv64 由 2FF4B0(seed=ourPriv) 展开。
+ * 304F5C：round1 吸 +0x20（priv64 高半），a4=+0x40 进 H(R||pk||m)，
+ * 300ECC 用 session 基址取标量。必须与 2FF4B0 产出的 Ed25519 pub 一致；
+ * 不可再用 X25519 setup pub 覆盖 +0x40（会导致 selfVerify=0）。
+ * +0x60 仍绑 peer setup pub（30769C memcmp）。
  */
 void pack_session_pre_identity(
         uint8_t *session, size_t sessionLen,
@@ -220,20 +222,18 @@ void pack_session_pre_identity(
     auto keygen = reinterpret_cast<lelink_ed25519_keygen_fn>(
             thumb_addr(g_liblelink_base, LELINK_ED25519_KEYGEN_OFF));
     alignas(16) uint8_t edPubTmp[32];
-    // 2FF4B0(edPub, priv64@+0, seed=ourPriv)：priv 供 304F5C；a4 再盖成 ourPub
+    // 2FF4B0(edPub@+0x40, priv64@+0, seed=ourPriv)：与 307478 身份块同构
     keygen(edPubTmp, session + 0x00, seed);
-    if (ourPub != nullptr) {
-        std::memcpy(session + 0x40, ourPub, 32);
-    } else {
-        std::memcpy(session + 0x40, edPubTmp, 32);
-    }
+    std::memcpy(session + 0x40, edPubTmp, 32);
     std::memcpy(session + 0x60, peerPub, 32);
     if (ourSalt != nullptr) {
         std::memcpy(session + 0x80, ourSalt, 32);
     }
     *reinterpret_cast<uint32_t *>(session + 0x120) = 0u;
-    log_hex("sign_a4_ourPub", session + 0x40, 32);
-    log_hex("ed25519_from_seed", edPubTmp, 32);
+    log_hex("sign_a4_edPub", session + 0x40, 32);
+    if (ourPub != nullptr) {
+        log_hex("setup_x25519_pub", ourPub, 32);
+    }
 }
 
 void build_layout128(
@@ -490,9 +490,9 @@ Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeVerifyType4Enc64(
     dump_p0_session("post_3078d4", session, sharedL, layout);
     __android_log_print(ANDROID_LOG_INFO, TAG, "%s OK native-3078d4", P0_TAG);
 
-    /* 门闩：本地用 SIGNATURE 密钥解开 enc64，再 305024(ourPub) 自检。 */
+    /* 门闩：3078D4 签的是 session+0xc0..0xff（128B）；pk 为 +0x40 Ed25519。 */
     {
-        alignas(16) uint8_t sigKey[16], sigIv[16], sigPlain[64], msg[64];
+        alignas(16) uint8_t sigKey[16], sigIv[16], sigPlain[64], msg[128];
         auto kdf = reinterpret_cast<lelink_kdf_fn>(thumb_addr(g_liblelink_base, LELINK_KDF_OFF));
         const char *lk = "LELINK-VERIFY_SIGNATURE-KEY";
         const char *ln = "LELINK-VERIFY-SIGNATURE-NONCE";
@@ -517,13 +517,19 @@ Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeVerifyType4Enc64(
         std::memcpy(sigPlain, enc64, 64);
         aesCrypt(aesCtx, 0, 64, iv, enc64, sigPlain);
         aesFree(aesCtx);
-        std::memcpy(msg, session + 0xc0, 64);
+        std::memcpy(msg, session + 0xc0, 128);
         auto ver = reinterpret_cast<lelink_ed25519_verify_fn>(
                 thumb_addr(g_liblelink_base, LELINK_ED25519_VERIFY_OFF));
-        int selfOk = (kOk && nOk) ? ver(sigPlain, msg, 64, session + 0x40) : 0;
+        int selfOk = (kOk && nOk) ? ver(sigPlain, msg, 128, session + 0x40) : 0;
+        int self64 = (kOk && nOk) ? ver(sigPlain, msg, 64, session + 0x40) : 0;
+        int selfSetup = 0;
+        if (kOk && nOk) {
+            selfSetup = ver(sigPlain, msg, 128, ourPubL);
+        }
         __android_log_print(
-                ANDROID_LOG_INFO, TAG, "%s selfVerify=%d kdf=%d/%d plainHead=%02x%02x",
-                P0_TAG, selfOk, kOk, nOk, sigPlain[0], sigPlain[1]);
+                ANDROID_LOG_INFO, TAG,
+                "%s selfVerify=%d self64=%d selfSetupPub=%d kdf=%d/%d plainHead=%02x%02x",
+                P0_TAG, selfOk, self64, selfSetup, kOk, nOk, sigPlain[0], sigPlain[1]);
         log_hex("self_sig", sigPlain, 64);
     }
 
