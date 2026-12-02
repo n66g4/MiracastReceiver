@@ -79,6 +79,7 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_MEDIA_TITLES = "media_titles"
         const val EXTRA_START_INDEX = "start_index"
         const val EXTRA_IS_AIRPLAY_MIRROR = "is_airplay_mirror"
+        const val EXTRA_IS_LELINK_MIRROR = "is_lelink_mirror"
 
         // Miracast 额外参数
         const val EXTRA_SOURCE_TYPE = "SOURCE_TYPE"
@@ -104,6 +105,7 @@ class PlayerActivity : AppCompatActivity() {
         val mirrorSurface: Surface? get() = mirrorSurfaces.surface
         val airPlaySurface: Surface? get() = mirrorSurfaces.surfaceFor(MirrorSurfaceSource.AIRPLAY)
         val miracastSurface: Surface? get() = mirrorSurfaces.surfaceFor(MirrorSurfaceSource.MIRACAST)
+        val lelinkSurface: Surface? get() = mirrorSurfaces.surfaceFor(MirrorSurfaceSource.LELINK)
 
         private fun updatePublishedMirrorSurface(owner: Any, surface: Surface?, source: MirrorSurfaceSource?) {
             if (mirrorSurfaces.publish(owner, surface, source)) mirrorSurfaceListener?.invoke()
@@ -154,6 +156,7 @@ class PlayerActivity : AppCompatActivity() {
     private var progressUpdateJob: Job? = null
     private var qualityHeight: Int = QUALITY_AUTO
     private var isMiracastSession = false
+    private var isLelinkSession = false
     private var isAirPlayMirrorSession = false
     private var isPlayerVisible = false
     private var screenOnSessionActive = false
@@ -231,6 +234,7 @@ class PlayerActivity : AppCompatActivity() {
                     when (intent.getStringExtra(EXTRA_SOURCE_TYPE)) {
                         "AIRPLAY" -> if (!isAirPlayMirrorSession) return
                         "MIRACAST" -> if (!isMiracastSession) return
+                        "LELINK" -> if (!isLelinkSession) return
                     }
                     stopPlayback()
                     exitPlayer()
@@ -648,6 +652,11 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
 
+        if (intent?.getBooleanExtra(EXTRA_IS_LELINK_MIRROR, false) == true) {
+            startLelinkMirrorPlayback()
+            return
+        }
+
         val list = intent?.getStringArrayListExtra(EXTRA_MEDIA_URIS)
             ?: intent?.getStringExtra(EXTRA_MEDIA_URI)?.let { arrayListOf(it) }
             ?: arrayListOf()
@@ -680,6 +689,7 @@ class PlayerActivity : AppCompatActivity() {
         Timber.i("Starting AirPlay mirror playback")
         isAirPlayMirrorSession = true
         isMiracastSession = false
+        isLelinkSession = false
         streamInfoTracker.reset()
         screenOnSessionActive = true
         updateScreenOn()
@@ -701,6 +711,31 @@ class PlayerActivity : AppCompatActivity() {
         showRotateButton(focus = false)
     }
 
+    private fun startLelinkMirrorPlayback() {
+        Timber.i("Starting Lelink mirror playback")
+        isLelinkSession = true
+        isAirPlayMirrorSession = false
+        isMiracastSession = false
+        streamInfoTracker.reset()
+        screenOnSessionActive = true
+        updateScreenOn()
+        stopImageSlideShow()
+        player?.clearVideoSurface()
+        player?.pause()
+        playerView.player = null
+        playerView.visibility = View.GONE
+        mirrorSurfaceView.visibility = View.VISIBLE
+        imageView.visibility = View.GONE
+        tvTitle.text = getString(R.string.title_lelink_mirror)
+        tvStatus.text = getString(R.string.status_receiving_lelink)
+        tvError.visibility = View.GONE
+        updateBufferingState(false)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        publishMirrorSurface()
+        applyRotation()
+        showRotateButton(focus = false)
+    }
+
     /**
      * 把镜像 SurfaceView 的 Surface 发布给解码器。AirPlay 镜像和 Miracast 共用这一块
      * Surface —— 两者都是「解码器直接送显」的实时镜像，不经过 ExoPlayer。
@@ -710,10 +745,18 @@ class PlayerActivity : AppCompatActivity() {
      */
     private fun publishMirrorSurface() {
         val waitingText = getString(
-            if (isMiracastSession) R.string.status_waiting_windows else R.string.status_waiting_airplay
+            when {
+                isMiracastSession -> R.string.status_waiting_windows
+                isLelinkSession -> R.string.status_waiting_lelink
+                else -> R.string.status_waiting_airplay
+            }
         )
         val activeText = getString(
-            if (isMiracastSession) R.string.status_receiving_windows else R.string.status_receiving_iphone
+            when {
+                isMiracastSession -> R.string.status_receiving_windows
+                isLelinkSession -> R.string.status_receiving_lelink
+                else -> R.string.status_receiving_iphone
+            }
         )
 
         fun publish(holder: SurfaceHolder) {
@@ -802,6 +845,7 @@ class PlayerActivity : AppCompatActivity() {
         Timber.i("Starting Miracast display: rtpPort=$rtpPort session=$sessionId")
         isMiracastSession = true
         isAirPlayMirrorSession = false
+        isLelinkSession = false
         streamInfoTracker.reset()
         screenOnSessionActive = true
         updateScreenOn()
@@ -828,6 +872,7 @@ class PlayerActivity : AppCompatActivity() {
         Timber.i("Playing media: $uri")
         isMiracastSession = false
         isAirPlayMirrorSession = false
+        isLelinkSession = false
         screenOnSessionActive = true
         streamInfoTracker.reset()
         stopImageSlideShow()
@@ -904,6 +949,7 @@ class PlayerActivity : AppCompatActivity() {
         Timber.i("Showing image: $uri")
         isMiracastSession = false
         isAirPlayMirrorSession = false
+        isLelinkSession = false
         screenOnSessionActive = true
         player?.pause()
         playerView.visibility = View.GONE
@@ -1250,6 +1296,7 @@ class PlayerActivity : AppCompatActivity() {
         val source = when {
             isAirPlayMirrorSession -> MirrorSurfaceSource.AIRPLAY
             isMiracastSession -> MirrorSurfaceSource.MIRACAST
+            isLelinkSession -> MirrorSurfaceSource.LELINK
             else -> null
         }
         val target = if (source == null) null else if (useTexture) mirrorTextureSurface else mirrorHolderSurface
@@ -1346,7 +1393,7 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun isMirrorSession() = isAirPlayMirrorSession || isMiracastSession
+    private fun isMirrorSession() = isAirPlayMirrorSession || isMiracastSession || isLelinkSession
 
     private fun activeMirrorCrop(): RectF =
         if (isMirrorSession() && (autoRotateToFit || manualRotationDegrees != 0)) mirrorContent else RectF(0f, 0f, 1f, 1f)
@@ -1634,6 +1681,7 @@ class PlayerActivity : AppCompatActivity() {
             sendBroadcast(Intent("top.jast.miracastreceiver.DISCONNECT_SENDER").apply {
                 setPackage(packageName)
                 putExtra("miracast", isMiracastSession)
+                putExtra("lelink", isLelinkSession)
             })
         }
         stopPlayback(endCastSession = true)

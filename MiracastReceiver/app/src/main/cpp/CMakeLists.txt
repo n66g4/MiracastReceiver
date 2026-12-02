@@ -50,3 +50,9 @@ add_library(castplus_network_compat SHARED castplus_network_compat.c)
 set_target_properties(castplus_network_compat PROPERTIES C_VISIBILITY_PRESET hidden)
 target_link_options(castplus_network_compat PRIVATE "-Wl,-z,global")
 target_link_libraries(castplus_network_compat ${log-lib})
+
+# HappyCast5 verify type4：arm32 上 dlopen 官方 liblelink 并调用 FUN_003178d4。
+if(ANDROID_ABI STREQUAL "armeabi-v7a")
+    add_library(lelink_verify_jni SHARED lelink_verify_jni.cpp)
+    target_link_libraries(lelink_verify_jni ${log-lib} dl)
+endif()

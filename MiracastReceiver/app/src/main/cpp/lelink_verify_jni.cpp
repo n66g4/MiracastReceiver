@@ -1,0 +1,460 @@
+#include <android/log.h>
+#include <dlfcn.h>
+#include <jni.h>
+#include <link.h>
+#include <pthread.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#define TAG "LelinkNativeVerify"
+/** DTP9733 无 Frida 时：logcat \| grep P0_GOLDEN */
+#define P0_TAG "P0_GOLDEN"
+#define LIBLELINK_NAME "libhpplay_liblelink.so"
+#define LIBSRT_NAME "libsrt.so"
+/** IDA 真 VA（ELF vaddr）；Ghidra 标签 +0x10000 为误标（见 porting.md §0）。 */
+#define LELINK_SIGNATURE_PLAIN_OFF 0x304f5cu
+#define LELINK_VERIFY_TYPE4_OFF 0x3078d4u
+#define LELINK_HANDSHAKE_IDENTITY_OFF 0x30769cu
+#define LELINK_LAYOUT_EXTRACT_OFF 0x307884u
+/** Ed25519 keygen：2FF4B0(pub32, priv64, seed32)；priv=SHA512(seed) 钳位。 */
+#define LELINK_ED25519_KEYGEN_OFF 0x2ff4b0u
+/** FUN_0031406e(layout, param_3)：128B session 布局，非 0x40。 */
+#define LELINK_LAYOUT_LEN 0x80
+
+namespace {
+
+uintptr_t g_liblelink_base = 0;
+void *g_liblelink_handle = nullptr;
+
+/** arm32 库为 Thumb；经函数指针调用须置 LSB=1，否则 SIGILL。 */
+/**
+ * 官方 shake session（calloc 0x238）：
+ *   +0x00..+0x3f = Ed25519 priv64（scalar‖nonce）
+ *   +0x40..+0x5f = Ed25519 pub32   ← 3078D4 的 304F5C a4
+ *   +0x60..+0x7f = peer ECDH pub   ← 30769C memcmp
+ *   +0x80..      = ourSalt 等
+ *   +0xc0/+0x100 = 30769C 写入（ephemeral pub / IKM）；禁止再覆盖 +0x100
+ *   +0x120       = flag（30769C 置 1）
+ */
+using lelink_signature_plain_fn = void (*)(void *out64, void *layout128, int len, void *arg4,
+                                              void *arg5);
+using lelink_verify_type4_fn = int (*)(void *session, void *out64);
+/** 30769C(session, proof64, peerPub)：写 +0xe0←proof[0:32]、+0xc0/+0x100、+0x120=1。 */
+using lelink_handshake_identity_fn = int (*)(void *session, void *proof64, void *peerPub);
+using lelink_layout_extract_fn = int (*)(void *session, void *out32);
+/** 2FF4B0(pub_out32, priv_out64, seed32) */
+using lelink_ed25519_keygen_fn = void (*)(void *pub32, void *priv64, void *seed32);
+
+static uintptr_t thumb_addr(uintptr_t base, uintptr_t offset) {
+    return base + offset + 1u;
+}
+
+static void log_hex(const char *field, const uint8_t *buf, size_t len) {
+    if (buf == nullptr || len == 0) return;
+    char line[520];
+    size_t off = 0;
+    const size_t chunk = 32;
+    for (size_t base = 0; base < len; base += chunk) {
+        size_t n = len - base;
+        if (n > chunk) n = chunk;
+        char *p = line;
+        size_t cap = sizeof(line);
+        int w = snprintf(p, cap, "%s %s[%zu..%zu]=", P0_TAG, field, base, base + n - 1);
+        if (w < 0) return;
+        p += (size_t) w;
+        cap -= (size_t) w;
+        for (size_t i = 0; i < n && cap > 2; i++) {
+            w = snprintf(p, cap, "%02x", buf[base + i]);
+            if (w < 0) return;
+            p += (size_t) w;
+            cap -= (size_t) w;
+        }
+        __android_log_print(ANDROID_LOG_INFO, TAG, "%s", line);
+    }
+}
+
+static void dump_p0_session(const char *phase, const uint8_t *session, const uint8_t *ecdh_shared,
+                          const uint8_t *layout128) {
+    __android_log_print(ANDROID_LOG_INFO, TAG, "%s phase=%s +0x120=%u +0x234=%u", P0_TAG,
+                        phase, *reinterpret_cast<const uint32_t *>(session + 0x120),
+                        *reinterpret_cast<const uint32_t *>(session + 0x234));
+    log_hex("ecdh_shared_input", ecdh_shared, 32);
+    log_hex("session_0x60", session + 0x60, 32);
+    log_hex("session_0x100", session + 0x100, 32);
+    log_hex("session_0xc0_128", session + 0xc0, 128);
+    log_hex("layout128", layout128, 128);
+}
+
+int find_liblelink_base(struct dl_phdr_info *info, size_t /*size*/, void * /*data*/) {
+    if (info->dlpi_name == nullptr || info->dlpi_name[0] == '\0') {
+        return 0;
+    }
+    if (std::strstr(info->dlpi_name, LIBLELINK_NAME) != nullptr) {
+        g_liblelink_base = info->dlpi_addr;
+        return 1;
+    }
+    return 0;
+}
+
+struct sig_plain_job {
+    lelink_signature_plain_fn fn;
+    void *out64;
+    void *layout;
+    void *session;
+};
+
+static void *sig_plain_thread(void *arg) {
+    auto *job = static_cast<sig_plain_job *>(arg);
+    job->fn(job->out64, job->layout, LELINK_LAYOUT_LEN,
+            static_cast<uint8_t *>(job->session) + 0x40, job->session);
+    return nullptr;
+}
+
+/** 314f5c 栈较深；在独立 pthread（2MiB stack）上调用，降低主线程 SIGSEGV 风险。 */
+static void invoke_signature_plain(lelink_signature_plain_fn fn, void *plain64, void *layout, void *session) {
+    sig_plain_job job{fn, plain64, layout, session};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 12u * 1024u * 1024u);
+    pthread_t th;
+    if (pthread_create(&th, &attr, sig_plain_thread, &job) != 0) {
+        __android_log_print(ANDROID_LOG_WARN, TAG, "pthread_create failed, calling inline");
+        fn(plain64, layout, LELINK_LAYOUT_LEN,
+            static_cast<uint8_t *>(session) + 0x40, session);
+    } else {
+        pthread_join(th, nullptr);
+    }
+    pthread_attr_destroy(&attr);
+}
+
+bool ensure_liblelink(JNIEnv *env, jobject context) {
+    if (g_liblelink_base != 0 && g_liblelink_handle != nullptr) {
+        return true;
+    }
+    g_liblelink_handle = dlopen(LIBLELINK_NAME, RTLD_NOW | RTLD_NOLOAD);
+    if (g_liblelink_handle != nullptr) {
+        g_liblelink_base = 0;
+        dl_iterate_phdr(find_liblelink_base, nullptr);
+        if (g_liblelink_base != 0) {
+            __android_log_print(ANDROID_LOG_INFO, TAG, "liblelink already mapped base=0x%lx",
+                                (unsigned long) g_liblelink_base);
+            return true;
+        }
+    }
+    jclass ctxCls = env->GetObjectClass(context);
+    jmethodID appInfoMid = env->GetMethodID(ctxCls, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;");
+    jobject appInfo = env->CallObjectMethod(context, appInfoMid);
+    jclass appInfoCls = env->GetObjectClass(appInfo);
+    jfieldID nativeDirFid = env->GetFieldID(appInfoCls, "nativeLibraryDir", "Ljava/lang/String;");
+    auto nativeDir = (jstring) env->GetObjectField(appInfo, nativeDirFid);
+    const char *dir = env->GetStringUTFChars(nativeDir, nullptr);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", dir, LIBLELINK_NAME);
+    env->ReleaseStringUTFChars(nativeDir, dir);
+
+    char srtPath[512];
+    snprintf(srtPath, sizeof(srtPath), "%s/%s", dir, LIBSRT_NAME);
+    void *srtHandle = dlopen(srtPath, RTLD_NOW | RTLD_GLOBAL);
+    if (srtHandle == nullptr) {
+        __android_log_print(ANDROID_LOG_WARN, TAG, "libsrt dlopen: %s", dlerror());
+    }
+
+    g_liblelink_handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+    if (g_liblelink_handle == nullptr) {
+        __android_log_print(ANDROID_LOG_WARN, TAG, "dlopen failed: %s", dlerror());
+        return false;
+    }
+    g_liblelink_base = 0;
+    dl_iterate_phdr(find_liblelink_base, nullptr);
+    if (g_liblelink_base == 0) {
+        __android_log_print(ANDROID_LOG_WARN, TAG, "dl_iterate_phdr: base not found");
+        return false;
+    }
+    // 勿调用官方 JNI_OnLoad：会向 com.hpplay.* 注册 native，缺类会直接 abort。
+    __android_log_print(ANDROID_LOG_INFO, TAG, "liblelink base=0x%lx", (unsigned long) g_liblelink_base);
+    return true;
+}
+
+/** 填 30769C 前字段：Ed25519 identity@0..0x5f、peerPub@0x60、ourSalt@0x80。 */
+void pack_session_pre_identity(
+        uint8_t *session, size_t sessionLen,
+        const uint8_t * /*ourPriv*/, const uint8_t *peerPub, const uint8_t *ourSalt) {
+    std::memset(session, 0, sessionLen);
+    if (sessionLen < 0x238) return;
+    alignas(16) uint8_t seed[32];
+    // 与官方 303F50 同源：/dev/urandom；失败则用零种子（仅保不崩）。
+    FILE *ur = fopen("/dev/urandom", "rb");
+    if (ur != nullptr) {
+        fread(seed, 1, 32, ur);
+        fclose(ur);
+    } else {
+        std::memset(seed, 0, sizeof(seed));
+    }
+    auto keygen = reinterpret_cast<lelink_ed25519_keygen_fn>(
+            thumb_addr(g_liblelink_base, LELINK_ED25519_KEYGEN_OFF));
+    // 2FF4B0(pub@+0x40, priv64@+0, seed) —— 与 307478 / 3163D4 一致
+    keygen(session + 0x40, session + 0x00, seed);
+    std::memcpy(session + 0x60, peerPub, 32);
+    if (ourSalt != nullptr) {
+        std::memcpy(session + 0x80, ourSalt, 32);
+    }
+    *reinterpret_cast<uint32_t *>(session + 0x120) = 0u;
+    log_hex("ed25519_pub", session + 0x40, 32);
+}
+
+void build_layout128(
+        uint8_t *layout,
+        const uint8_t *peerSalt, const uint8_t *peerPub,
+        const uint8_t *ourSalt, const uint8_t *ourPub) {
+    std::memcpy(layout + 0, peerSalt, 32);
+    std::memcpy(layout + 32, peerPub, 32);
+    std::memcpy(layout + 64, ourSalt, 32);
+    std::memcpy(layout + 96, ourPub, 32);
+}
+
+struct identity_job {
+    lelink_handshake_identity_fn fn;
+    void *session;
+    void *layout;
+    void *peerPub;
+    int result;
+};
+
+static void *identity_thread(void *arg) {
+    auto *job = static_cast<identity_job *>(arg);
+    job->result = job->fn(job->session, job->layout, job->peerPub);
+    return nullptr;
+}
+
+static int run_handshake_identity(void *session, void *layout128, void *peerPub) {
+    auto fn = reinterpret_cast<lelink_handshake_identity_fn>(
+            thumb_addr(g_liblelink_base, LELINK_HANDSHAKE_IDENTITY_OFF));
+    identity_job job{fn, session, layout128, peerPub, 0};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 4u * 1024u * 1024u);
+    pthread_t th;
+    if (pthread_create(&th, &attr, identity_thread, &job) != 0) {
+        job.result = fn(session, layout128, peerPub);
+    } else {
+        pthread_join(th, nullptr);
+    }
+    pthread_attr_destroy(&attr);
+    __android_log_print(
+            job.result == 1 ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, TAG, "sub_30769C -> %d",
+            job.result);
+    return job.result;
+}
+
+struct enc64_job {
+    lelink_verify_type4_fn fn;
+    void *session;
+    void *out64;
+    int result;
+};
+
+static void *enc64_thread(void *arg) {
+    auto *job = static_cast<enc64_job *>(arg);
+    job->result = job->fn(job->session, job->out64);
+    return nullptr;
+}
+
+static int invoke_verify_type4(lelink_verify_type4_fn fn, void *session, void *enc64) {
+    enc64_job job{fn, session, enc64, 0};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 4u * 1024u * 1024u);
+    pthread_t th;
+    if (pthread_create(&th, &attr, enc64_thread, &job) != 0) {
+        job.result = fn(session, enc64);
+    } else {
+        pthread_join(th, nullptr);
+    }
+    pthread_attr_destroy(&attr);
+    return job.result;
+}
+
+/** 307884：把 session+0xc0 的 32B ephemeral pub 拷到 out32。 */
+static int extract_session_layout(void *session, uint8_t *out32) {
+    auto fn = reinterpret_cast<lelink_layout_extract_fn>(
+            thumb_addr(g_liblelink_base, LELINK_LAYOUT_EXTRACT_OFF));
+    int ok = fn(session, out32);
+    if (ok != 1) {
+        std::memcpy(out32, static_cast<uint8_t *>(session) + 0xc0, 32);
+    }
+    __android_log_print(
+            ok == 1 ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, TAG, "sub_307884 -> %d", ok);
+    return ok;
+}
+
+/** @return 1 = ready for 304f5c / 3078d4.
+ *  proof64 = 手机 type4：identity_enc32‖peerPub32，作为 30769C 的 a2（写入 session+0xe0）。 */
+static int prepare_verify_session(
+        uint8_t *session, size_t sessionLen, const uint8_t *ourPriv, const uint8_t *peerPub,
+        const uint8_t *proof64, const uint8_t *peerSalt, const uint8_t *ourSalt,
+        const uint8_t *ourPub, uint8_t *layout128) {
+    pack_session_pre_identity(session, sessionLen, ourPriv, peerPub, ourSalt);
+    build_layout128(layout128, peerSalt, peerPub, ourSalt, ourPub);
+    if (run_handshake_identity(session, const_cast<uint8_t *>(proof64),
+                               const_cast<uint8_t *>(peerPub)) != 1) {
+        return 0;
+    }
+    extract_session_layout(session, layout128);
+    return 1;
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeSealVerifyType4(
+        JNIEnv *env,
+        jclass /*clazz*/,
+        jobject context,
+        jbyteArray ourPriv,
+        jbyteArray shared,
+        jbyteArray peerProof,
+        jbyteArray peerSalt,
+        jbyteArray peerPub,
+        jbyteArray ourSalt,
+        jbyteArray ourPub) {
+    if (!ensure_liblelink(env, context)) {
+        return nullptr;
+    }
+    if (env->GetArrayLength(peerProof) < 64) {
+        return nullptr;
+    }
+    jbyte *pPriv = env->GetByteArrayElements(ourPriv, nullptr);
+    jbyte *pShared = env->GetByteArrayElements(shared, nullptr);
+    jbyte *pProof = env->GetByteArrayElements(peerProof, nullptr);
+    jbyte *pPSalt = env->GetByteArrayElements(peerSalt, nullptr);
+    jbyte *pPPub = env->GetByteArrayElements(peerPub, nullptr);
+    jbyte *pOSalt = env->GetByteArrayElements(ourSalt, nullptr);
+    jbyte *pOPub = env->GetByteArrayElements(ourPub, nullptr);
+
+    alignas(16) uint8_t session[0x400];
+    const auto *peerPubPtr = reinterpret_cast<const uint8_t *>(pPPub);
+    uint8_t layout[128];
+  const auto *pPrivU = reinterpret_cast<const uint8_t *>(pPriv);
+    if (prepare_verify_session(
+            session, sizeof(session), pPrivU, peerPubPtr,
+            reinterpret_cast<const uint8_t *>(pProof),
+            reinterpret_cast<const uint8_t *>(pPSalt),
+            reinterpret_cast<const uint8_t *>(pOSalt),
+            reinterpret_cast<const uint8_t *>(pOPub), layout) != 1) {
+        env->ReleaseByteArrayElements(ourPriv, pPriv, JNI_ABORT);
+        env->ReleaseByteArrayElements(shared, pShared, JNI_ABORT);
+        env->ReleaseByteArrayElements(peerProof, pProof, JNI_ABORT);
+        env->ReleaseByteArrayElements(peerSalt, pPSalt, JNI_ABORT);
+        env->ReleaseByteArrayElements(peerPub, pPPub, JNI_ABORT);
+        env->ReleaseByteArrayElements(ourSalt, pOSalt, JNI_ABORT);
+        env->ReleaseByteArrayElements(ourPub, pOPub, JNI_ABORT);
+        return nullptr;
+    }
+    /* 保留 30769C 写入的 +0x100 IKM；a4=session+0x40 现为 Ed25519 pub。 */
+    dump_p0_session("pre_304f5c", session, reinterpret_cast<const uint8_t *>(pShared), layout);
+
+    alignas(16) uint8_t plain64[64];
+    std::memset(plain64, 0, sizeof(plain64));
+
+    auto fn = reinterpret_cast<lelink_signature_plain_fn>(
+            thumb_addr(g_liblelink_base, LELINK_SIGNATURE_PLAIN_OFF));
+    invoke_signature_plain(fn, plain64, layout, session);
+    log_hex("plain64", plain64, 64);
+
+    env->ReleaseByteArrayElements(ourPriv, pPriv, JNI_ABORT);
+    env->ReleaseByteArrayElements(shared, pShared, JNI_ABORT);
+    env->ReleaseByteArrayElements(peerProof, pProof, JNI_ABORT);
+    env->ReleaseByteArrayElements(peerSalt, pPSalt, JNI_ABORT);
+    env->ReleaseByteArrayElements(peerPub, pPPub, JNI_ABORT);
+    env->ReleaseByteArrayElements(ourSalt, pOSalt, JNI_ABORT);
+    env->ReleaseByteArrayElements(ourPub, pOPub, JNI_ABORT);
+
+    jbyteArray result = env->NewByteArray(64);
+    env->SetByteArrayRegion(result, 0, 64, reinterpret_cast<jbyte *>(plain64));
+    __android_log_print(ANDROID_LOG_INFO, TAG, "verify sig-plain via sub_304F5C");
+    return result;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeVerifyType4Enc64(
+        JNIEnv *env,
+        jclass /*clazz*/,
+        jobject context,
+        jbyteArray ourPriv,
+        jbyteArray shared,
+        jbyteArray peerProof,
+        jbyteArray peerSalt,
+        jbyteArray peerPub,
+        jbyteArray ourSalt,
+        jbyteArray ourPub) {
+    if (!ensure_liblelink(env, context)) {
+        return nullptr;
+    }
+    if (env->GetArrayLength(peerProof) < 64) {
+        return nullptr;
+    }
+    jbyte *pPriv = env->GetByteArrayElements(ourPriv, nullptr);
+    jbyte *pShared = env->GetByteArrayElements(shared, nullptr);
+    jbyte *pProof = env->GetByteArrayElements(peerProof, nullptr);
+    jbyte *pPSalt = env->GetByteArrayElements(peerSalt, nullptr);
+    jbyte *pPPub = env->GetByteArrayElements(peerPub, nullptr);
+    jbyte *pOSalt = env->GetByteArrayElements(ourSalt, nullptr);
+    jbyte *pOPub = env->GetByteArrayElements(ourPub, nullptr);
+
+    /* 栈副本：避免 pthread 期间 JNI 临界指针失效 */
+    alignas(16) uint8_t ourPrivL[32], sharedL[32], proofL[64], peerSaltL[32], peerPubL[32],
+        ourSaltL[32], ourPubL[32];
+    std::memcpy(ourPrivL, pPriv, 32);
+    std::memcpy(sharedL, pShared, 32);
+    std::memcpy(proofL, pProof, 64);
+    std::memcpy(peerSaltL, pPSalt, 32);
+    std::memcpy(peerPubL, pPPub, 32);
+    std::memcpy(ourSaltL, pOSalt, 32);
+    std::memcpy(ourPubL, pOPub, 32);
+    env->ReleaseByteArrayElements(ourPriv, pPriv, JNI_ABORT);
+    env->ReleaseByteArrayElements(shared, pShared, JNI_ABORT);
+    env->ReleaseByteArrayElements(peerProof, pProof, JNI_ABORT);
+    env->ReleaseByteArrayElements(peerSalt, pPSalt, JNI_ABORT);
+    env->ReleaseByteArrayElements(peerPub, pPPub, JNI_ABORT);
+    env->ReleaseByteArrayElements(ourSalt, pOSalt, JNI_ABORT);
+    env->ReleaseByteArrayElements(ourPub, pOPub, JNI_ABORT);
+
+    alignas(16) uint8_t session[0x400];
+    uint8_t layout[128];
+    if (prepare_verify_session(
+                session, sizeof(session), ourPrivL, peerPubL, proofL, peerSaltL, ourSaltL, ourPubL,
+                layout) != 1) {
+        return nullptr;
+    }
+    /* 30769C 已写入 +0xc0(ephemeral pub) / +0x100(IKM=scalarmult(eph,proof[0:32])) / +0x120=1。
+     * 禁止再用 setup ECDH 覆盖 +0x100——那会让 3078D4 的 AES 密钥与手机侧不一致。 */
+    dump_p0_session("pre_3078d4", session, sharedL, layout);
+
+    /* shake_m2 type4 = 307884(session+0xc0 的 32B) ‖ 3078D4(enc64)。 */
+    alignas(16) uint8_t prefix32[32];
+    std::memset(prefix32, 0, sizeof(prefix32));
+    if (extract_session_layout(session, prefix32) != 1) {
+        std::memcpy(prefix32, session + 0xc0, 32);
+    }
+
+    alignas(16) uint8_t enc64[64];
+    std::memset(enc64, 0, sizeof(enc64));
+
+    auto fn = reinterpret_cast<lelink_verify_type4_fn>(
+            thumb_addr(g_liblelink_base, LELINK_VERIFY_TYPE4_OFF));
+    int ok = invoke_verify_type4(fn, session, enc64);
+
+    if (ok != 1) {
+        __android_log_print(ANDROID_LOG_WARN, TAG, "%s sub_3078D4 returned %d", P0_TAG, ok);
+        return nullptr;
+    }
+    log_hex("enc64", enc64, 64);
+    dump_p0_session("post_3078d4", session, sharedL, layout);
+    __android_log_print(ANDROID_LOG_INFO, TAG, "%s OK native-3078d4", P0_TAG);
+    jbyteArray result = env->NewByteArray(96);
+    env->SetByteArrayRegion(result, 0, 32, reinterpret_cast<jbyte *>(prefix32));
+    env->SetByteArrayRegion(result, 32, 64, reinterpret_cast<jbyte *>(enc64));
+    __android_log_print(ANDROID_LOG_INFO, TAG, "verify type4 m2=96B via 307884||3078D4");
+    return result;
+}

@@ -190,6 +190,13 @@ class MainActivity : AppCompatActivity() {
         tvDeviceName = findViewById(R.id.tv_device_name)
         tvDeviceIp = findViewById(R.id.tv_device_ip)
         tvStatus = findViewById(R.id.tv_status)
+        findViewById<SwitchCompat>(R.id.switch_lelink).apply {
+            isChecked = AppSettings.isLelinkEnabled(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                AppSettings.setLelinkEnabled(this@MainActivity, checked)
+                startCastService()
+            }
+        }
         findViewById<SwitchCompat>(R.id.switch_castplus).apply {
             isChecked = AppSettings.isCastPlusEnabled(this@MainActivity)
             isEnabled = Build.VERSION.SDK_INT >= 23
@@ -315,6 +322,11 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             while (true) {
                 val service = ReceiverStatus.service
+                findViewById<TextView>(R.id.tv_lelink_status).setText(
+                    if (AppSettings.isLelinkEnabled(this@MainActivity) &&
+                        service == ReceiverStatus.Service.RUNNING
+                    ) R.string.lelink_ready else R.string.lelink_off
+                )
                 val castPlus = CastPlusReceiver.current?.state?.value?.status ?: CastPlusReceiver.Status.OFF
                 findViewById<TextView>(R.id.tv_castplus_status).setText(when (castPlus) {
                     CastPlusReceiver.Status.OFF -> R.string.castplus_off

@@ -69,6 +69,12 @@ object AppSettings {
         prefs(context).edit().putBoolean("castplus_enabled", enabled).apply()
     }
 
+    /** Lelink/ColorOS mirror sink. Default on: fills the no-WFD screen-mirror gap. */
+    fun isLelinkEnabled(context: Context): Boolean = prefs(context).getBoolean("lelink_enabled", true)
+    fun setLelinkEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("lelink_enabled", enabled).apply()
+    }
+
     fun isAutoRotateToFit(context: Context): Boolean = prefs(context).getBoolean("auto_rotate_to_fit", false)
 
     fun setAutoRotateToFit(context: Context, enabled: Boolean) {
