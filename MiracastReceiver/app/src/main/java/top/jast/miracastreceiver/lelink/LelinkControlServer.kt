@@ -593,17 +593,37 @@ internal class LelinkControlServer(
         return primary
     }
 
-    /** type3: peer X25519 pub(32) + salt(32) → reply our pub(32) + salt(32); derive mirror keys. */
+    /**
+     * type3: peer X25519 pub(32)+salt(32) → our x_pk(32)+salt(32)。
+     * 密钥同源：seed → 2FF4B0(edPub,edPriv) → xSk=edPriv[0:32] → x_pk=305394(xSk)；
+     * verify 仍用同一 seed 做 2FF4B0 签名，避免 Ed/X 两套无关密钥。
+     */
     private fun buildCryptoResponse(peer: ByteArray?, binary: LelinkBinarySession): ByteArray {
         val out = ByteArray(64)
-        val priv = X25519PrivateKeyParameters(SecureRandom())
-        val ourPriv = ByteArray(32).also { priv.encode(it, 0) }
-        val ourPub = ByteArray(32).also { priv.generatePublicKey().encode(it, 0) }
+        val seed = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val ed = LelinkNativeVerify.ed25519Keygen(appContext, seed)
+        val xSk: ByteArray
+        val ourPub: ByteArray
+        val edPub: ByteArray?
+        if (ed != null && ed.size >= 96) {
+            edPub = ed.copyOfRange(0, 32)
+            xSk = ed.copyOfRange(32, 64)
+            ourPub = LelinkNativeVerify.curveScalarmult(appContext, xSk, null)
+                ?: ByteArray(32).also {
+                    org.bouncycastle.math.ec.rfc7748.X25519.scalarMultBase(xSk, 0, it, 0)
+                }
+        } else {
+            // native 不可用时退回独立 X25519（verify 侧仍会 2FF4B0(seed)）
+            edPub = null
+            val priv = X25519PrivateKeyParameters(seed, 0)
+            xSk = ByteArray(32).also { priv.encode(it, 0) }
+            ourPub = ByteArray(32).also { priv.generatePublicKey().encode(it, 0) }
+        }
         val ourSalt = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        // 与请求同构：pub||salt
         System.arraycopy(ourPub, 0, out, 0, 32)
         System.arraycopy(ourSalt, 0, out, 32, 32)
-        binary.ourPriv = ourPriv
+        // ourPriv 存 Ed seed，供 verify JNI 2FF4B0；ECDH 用 xSk
+        binary.ourPriv = seed
         binary.ourPub = ourPub
         binary.ourSalt = ourSalt
         if (peer != null && peer.size >= 64) {
@@ -611,36 +631,34 @@ internal class LelinkControlServer(
             val aSalt = peer.copyOfRange(32, 64)
             val bPub = peer.copyOfRange(32, 64)
             val bSalt = peer.copyOfRange(0, 32)
+            val privParam = X25519PrivateKeyParameters(xSk, 0)
             fun ecdh(theirPub: ByteArray): ByteArray? = runCatching {
                 val shared = ByteArray(32)
-                X25519Agreement().apply { init(priv) }
+                X25519Agreement().apply { init(privParam) }
                     .calculateAgreement(X25519PublicKeyParameters(theirPub, 0), shared, 0)
                 shared
             }.getOrNull()
             val sharedA = ecdh(aPub)
             val sharedB = ecdh(bPub)
-            // 门闩：官方 305394 与 BC X25519 是否同共享密钥 / 同 pub
-            val nativePub = LelinkNativeVerify.curveScalarmult(appContext, ourPriv, null)
-            val nativeShared = aPub.let { LelinkNativeVerify.curveScalarmult(appContext, ourPriv, it) }
+            val nativePub = LelinkNativeVerify.curveScalarmult(appContext, xSk, null)
+            val nativeShared = LelinkNativeVerify.curveScalarmult(appContext, xSk, aPub)
             val pubNativeOk = nativePub != null && nativePub.contentEquals(ourPub)
             val sharedNativeOk = nativeShared != null && sharedA != null && nativeShared.contentEquals(sharedA)
-            if (nativeShared != null && (sharedA == null || !sharedNativeOk)) {
-                Timber.w(
-                    "Lelink setup curve mismatch bc=%s native=%s — prefer native 305394",
-                    sharedA?.toHex(8), nativeShared.toHex(8)
-                )
-                binary.shared = nativeShared
-            } else {
-                binary.shared = sharedA
+            binary.shared = when {
+                nativeShared != null && (sharedA == null || !sharedNativeOk) -> {
+                    Timber.w(
+                        "Lelink setup curve mismatch bc=%s native=%s — prefer native 305394",
+                        sharedA?.toHex(8), nativeShared.toHex(8)
+                    )
+                    nativeShared
+                }
+                else -> sharedA ?: nativeShared
             }
             binary.peerPub = aPub
             binary.peerSalt = aSalt
             binary.altPeerPub = bPub
             binary.altPeerSalt = bSalt
             binary.altShared = sharedB
-            val pubCheck = ByteArray(32)
-            org.bouncycastle.math.ec.rfc7748.X25519.scalarMultBase(ourPriv, 0, pubCheck, 0)
-            val pubOk = pubCheck.contentEquals(ourPub)
             val shared = binary.shared
             if (shared != null) {
                 binary.setupComplete = true
@@ -650,11 +668,12 @@ internal class LelinkControlServer(
                     LelinkCrypto.hkdfSha512(shared, salt, "LELINK-MIRROR-VIDEO-IV".toByteArray(Charsets.US_ASCII), 32)
                 )
                 Timber.i(
-                    "Lelink setup ECDH ok pubSelf=%s pubNative=%s sharedNative=%s altB=%s ourPub=%s shared=%s",
-                    pubOk, pubNativeOk, sharedNativeOk, sharedB != null, ourPub.toHex(8), shared.toHex(8)
+                    "Lelink setup ECDH ok pubNative=%s sharedNative=%s altB=%s xPub=%s edPub=%s shared=%s",
+                    pubNativeOk, sharedNativeOk, sharedB != null,
+                    ourPub.toHex(8), edPub?.toHex(8), shared.toHex(8)
                 )
             } else {
-                Timber.w("Lelink setup ECDH failed for layout A pubSelf=%s", pubOk)
+                Timber.w("Lelink setup ECDH failed layout A")
             }
         }
         return out

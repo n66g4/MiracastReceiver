@@ -95,6 +95,15 @@ internal object LelinkNativeVerify {
         }
     }
 
+    /** 2FF4B0：返回 edPub32‖edPriv64；edPriv[0:32] 可作 305394 标量。 */
+    fun ed25519Keygen(context: Context, seed: ByteArray): ByteArray? {
+        if (!loaded || seed.size != 32) return null
+        return runCatching { nativeEd25519Keygen(context, seed) }.getOrElse {
+            Timber.w(it, "native ed25519 keygen failed")
+            null
+        }
+    }
+
     @JvmStatic
     private external fun nativeVerifyType4Enc64(
         context: Context,
@@ -124,5 +133,11 @@ internal object LelinkNativeVerify {
         context: Context,
         scalar: ByteArray,
         point: ByteArray?,
+    ): ByteArray?
+
+    @JvmStatic
+    private external fun nativeEd25519Keygen(
+        context: Context,
+        seed: ByteArray,
     ): ByteArray?
 }

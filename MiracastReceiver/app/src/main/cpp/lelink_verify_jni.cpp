@@ -196,10 +196,9 @@ bool ensure_liblelink(JNIEnv *env, jobject context) {
 
 /**
  * 填 30769C 前字段。
- * 实机 self64=1 证明 3078D4 签的是 session+0xc0 前 64B；
- * 但 selfSetupPub=0：手机验签用的是 setup 下发的 X25519 ourPub，不是 2FF4B0 的 Ed pub。
- * 因此 +0x40 必须 = setup ourPub；+0x00/+0x20 放 ourPriv（供 304F5C/300ECC）。
- * +0x60 仍绑 peer setup pub（30769C memcmp）。
+ * setup 与 verify 共用同一 Ed seed：2FF4B0 → edPriv64/+0x40=edPub；
+ * setup 线上下发的是 305394(edScalar) 的 x_pk（与 edPub 同源），手机可 mont↔ed 验签。
+ * +0x60 仍绑 peer setup pub（30769C memcmp）。ourPub 参数仅日志对照，不写入 +0x40。
  */
 void pack_session_pre_identity(
         uint8_t *session, size_t sessionLen,
@@ -208,26 +207,19 @@ void pack_session_pre_identity(
     std::memset(session, 0, sessionLen);
     if (sessionLen < 0x238) return;
     if (ourPriv != nullptr) {
-        // 304F5C round1 吸 +0x20；300ECC 从 session 基址取标量 → 两半都填 ourPriv
-        std::memcpy(session + 0x00, ourPriv, 32);
-        std::memcpy(session + 0x20, ourPriv, 32);
-    }
-    if (ourPub != nullptr) {
-        std::memcpy(session + 0x40, ourPub, 32);
-    } else if (ourPriv != nullptr) {
-        // 无 setup pub 时退回 2FF4B0(seed=ourPriv)
         auto keygen = reinterpret_cast<lelink_ed25519_keygen_fn>(
                 thumb_addr(g_liblelink_base, LELINK_ED25519_KEYGEN_OFF));
-        alignas(16) uint8_t edPubTmp[32];
-        keygen(edPubTmp, session + 0x00, const_cast<uint8_t *>(ourPriv));
-        std::memcpy(session + 0x40, edPubTmp, 32);
+        keygen(session + 0x40, session + 0x00, const_cast<uint8_t *>(ourPriv));
     }
     std::memcpy(session + 0x60, peerPub, 32);
     if (ourSalt != nullptr) {
         std::memcpy(session + 0x80, ourSalt, 32);
     }
     *reinterpret_cast<uint32_t *>(session + 0x120) = 0u;
-    log_hex("sign_a4_setupPub", session + 0x40, 32);
+    log_hex("sign_a4_edPub", session + 0x40, 32);
+    if (ourPub != nullptr) {
+        log_hex("setup_xPub", ourPub, 32);
+    }
 }
 
 void build_layout128(
@@ -552,5 +544,27 @@ Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeCurveScalarmult(
     curve(out, sc, pointArg);
     jbyteArray result = env->NewByteArray(32);
     env->SetByteArrayRegion(result, 0, 32, reinterpret_cast<jbyte *>(out));
+    return result;
+}
+
+/**
+ * 2FF4B0(seed) → edPub32‖edPriv64（96B）。
+ * edPriv64[0:32] 即已钳位标量，可直接喂 305394 得到与签名同源的 x_pk。
+ */
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeEd25519Keygen(
+        JNIEnv *env, jclass /*clazz*/, jobject context, jbyteArray seed32) {
+    if (!ensure_liblelink(env, context)) return nullptr;
+    if (env->GetArrayLength(seed32) < 32) return nullptr;
+    jbyte *pSeed = env->GetByteArrayElements(seed32, nullptr);
+    alignas(16) uint8_t seed[32], edPub[32], edPriv[64];
+    std::memcpy(seed, pSeed, 32);
+    env->ReleaseByteArrayElements(seed32, pSeed, JNI_ABORT);
+    auto keygen = reinterpret_cast<lelink_ed25519_keygen_fn>(
+            thumb_addr(g_liblelink_base, LELINK_ED25519_KEYGEN_OFF));
+    keygen(edPub, edPriv, seed);
+    jbyteArray result = env->NewByteArray(96);
+    env->SetByteArrayRegion(result, 0, 32, reinterpret_cast<jbyte *>(edPub));
+    env->SetByteArrayRegion(result, 32, 64, reinterpret_cast<jbyte *>(edPriv));
     return result;
 }
