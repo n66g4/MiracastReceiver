@@ -120,3 +120,25 @@ tools/wfdsink
 # Python Cast diagnostic scripts
 tools/__pycache__/
 HuaweiCastPlusEngine
+
+# --- rea_apk_work：本地逆向/重打包（勿提交大二进制与 decode 树）---
+rea_apk_work/lebo_gadget_repack/decode_876/
+rea_apk_work/jadx_summary/
+rea_apk_work/apktool/
+rea_apk_work/extracted_from_device/*.apk
+rea_apk_work/extracted_from_device/**/*.tgz
+rea_apk_work/extracted_from_device/hpplay_ota_pull_*/
+rea_apk_work/lebo_mod_repack/*-unsigned.apk
+rea_apk_work/lebo_mod_repack/*-aligned.apk
+rea_apk_work/lebo_gadget_repack/*-unsigned.apk
+rea_apk_work/lebo_gadget_repack/*-aligned.apk
+rea_apk_work/lebo_gadget_repack/libfrida-gadget.so
+rea_apk_work/lebo_gadget_repack/gadget.so
+rea_apk_work/p0_golden_hook/libp0_golden_hook.so
+rea_apk_work/p0_golden_hook/libshadowhook.so
+rea_apk_work/**/*.idsig
+rea_apk_work/p0_golden_hook/build-armv7/
+rea_apk_work/protocol_evidence/pcap/*.pcap
+rea_apk_work/protocol_evidence/pcap/*.log
+# 根目录误放的设备拉取包
+/hpplay-*.apk

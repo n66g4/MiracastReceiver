@@ -109,6 +109,12 @@
     <string name="notification_channel_description">Keeps the cast receiver service running</string>
     <string name="notification_waiting">Waiting for AirPlay / DLNA / Miracast connections</string>
     <string name="notification_stop_cast">Stop casting</string>
+    <string name="lelink_enable">Lelink / ColorOS mirror (experimental)</string>
+    <string name="lelink_off">Lelink is off. Enable it so OPPO / ColorOS system casting can find this receiver.</string>
+    <string name="lelink_ready">Lelink receiver ready. On the OPPO phone, open system cast / wireless projection.</string>
+    <string name="title_lelink_mirror">Phone mirror (Lelink)</string>
+    <string name="status_waiting_lelink">Waiting for Lelink picture…</string>
+    <string name="status_receiving_lelink">Receiving Lelink mirror…</string>
     <string name="castplus_enable">Huawei Cast+ receiver (experimental)</string>
     <string name="castplus_off">Cast+ is off. Enable it to test wireless projection from a Huawei phone.</string>
     <string name="castplus_unsupported">Cast+ requires Android 6 or later and an ARM device.</string>

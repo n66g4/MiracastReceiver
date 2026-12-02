@@ -68,6 +68,7 @@ class CastReceiverService : Service() {
     private lateinit var castPlayerBridge: CastPlayerBridge
     private lateinit var googleCastReceiver: GoogleCastReceiver
     private lateinit var castPlusReceiver: top.jast.miracastreceiver.castplus.CastPlusReceiver
+    private lateinit var lelinkReceiver: top.jast.miracastreceiver.lelink.LelinkReceiver
     private lateinit var ssdpServer: SsdpServer
     private lateinit var upnpHttpServer: UpnpHttpServer
     private lateinit var wfdServer: WfdServer
@@ -97,6 +98,7 @@ class CastReceiverService : Service() {
             ssdpServer.refreshAdvertisement()
             googleCastReceiver.updateDisplayName(name)
             castPlusReceiver.updateDisplayName(name)
+            lelinkReceiver.updateDisplayName(name)
             wifiDirectManager.updateDeviceName(name)
             syncRootDeviceName()
         }
@@ -112,11 +114,13 @@ class CastReceiverService : Service() {
             when (intent?.action) {
                 CastPlayerBridge.ACTION_STATE -> castPlayerBridge.onState(intent)
                 "top.jast.miracastreceiver.DISCONNECT_SENDER" -> {
-                    if (intent.getBooleanExtra("miracast", false)) {
-                        wfdServer.disconnectSender()
-                        wifiDirectManager.disconnectSender()
-                    } else {
-                        airPlayReceiver.disconnectSender()
+                    when {
+                        intent.getBooleanExtra("miracast", false) -> {
+                            wfdServer.disconnectSender()
+                            wifiDirectManager.disconnectSender()
+                        }
+                        intent.getBooleanExtra("lelink", false) -> lelinkReceiver.disconnectSender()
+                        else -> airPlayReceiver.disconnectSender()
                     }
                 }
                 ACTION_UPDATE_POSITION -> {
@@ -223,8 +227,22 @@ class CastReceiverService : Service() {
             airPlayPlayerStarted = false
             runCatching { airPlayReceiver.disconnectSender() }
             runCatching { wfdServer.disconnectSender() }
+            runCatching { lelinkReceiver.disconnectSender() }
             dlnaRenderer.setStopped()
         }
+        lelinkReceiver = top.jast.miracastreceiver.lelink.LelinkReceiver(
+            context = this,
+            displayNameProvider = { DeviceInfoProvider(this).getDeviceName() },
+            mirrorWidth = mirrorResolution.first,
+            mirrorHeight = mirrorResolution.second,
+            onTakePlayback = {
+                sendBroadcast(Intent(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_REPLACED).setPackage(packageName))
+                airPlayPlayerStarted = false
+                runCatching { airPlayReceiver.disconnectSender() }
+                runCatching { wfdServer.disconnectSender() }
+                dlnaRenderer.setStopped()
+            }
+        )
         val playerStateFilter = IntentFilter().apply {
             addAction(CastPlayerBridge.ACTION_STATE)
             addAction("top.jast.miracastreceiver.DISCONNECT_SENDER")
@@ -488,6 +506,7 @@ class CastReceiverService : Service() {
             Timber.i("Cast services already running — only retrying Wi-Fi Direct")
             runCatching { wifiDirectManager.start() }
             updateCastPlus()
+            updateLelink()
             return
         }
 
@@ -518,15 +537,23 @@ class CastReceiverService : Service() {
 
     private fun startAllServices() {
         servicesStarted = true
-        // 启动 AirPlay 2 接收器
-        airPlayReceiver.start()
+        // Lelink 调试：ColorOS 会误连 AirPlay 临时 data-port，先避开冲突。
+        val lelinkOn = AppSettings.isLelinkEnabled(this)
+        if (lelinkOn) {
+            Timber.i("Lelink enabled: skipping AirPlay start to avoid mirror-port clash")
+        } else {
+            airPlayReceiver.start()
+        }
         // Surface 重建时，恢复 AirPlay URL 视频与屏幕镜像的输出
-        top.jast.miracastreceiver.ui.PlayerActivity.mirrorSurfaceListener = { airPlayReceiver.onVideoSurfaceChanged() }
+        top.jast.miracastreceiver.ui.PlayerActivity.mirrorSurfaceListener = {
+            if (!lelinkOn) airPlayReceiver.onVideoSurfaceChanged()
+            lelinkReceiver.onVideoSurfaceChanged()
+        }
 
-        // 启动 DLNA/UPnP 服务
         upnpHttpServer.start()
         ssdpServer.start()
-        googleCastReceiver.start()
+        if (!lelinkOn) googleCastReceiver.start()
+        else Timber.i("Lelink enabled: skipping Google Cast listener")
 
         // 启动 Windows 无线显示器（Miracast/WFD）
         // Inject after onGroupCreated: createGroup is asynchronous and can overwrite WFD IE.
@@ -539,15 +566,30 @@ class CastReceiverService : Service() {
         wfdServer.start()
         ReceiverStatus.service = ReceiverStatus.Service.RUNNING
         updateCastPlus()
+        updateLelink()
 
-        Timber.i("All cast services started (AirPlay + DLNA + Miracast/WFD + experimental Google Cast)")
+        Timber.i("All cast services started (AirPlay + DLNA + Miracast/WFD + Lelink + experimental Google Cast)")
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun updateCastPlus() {
-        if (top.jast.miracastreceiver.util.AppSettings.isCastPlusEnabled(this)) castPlusReceiver.start()
-        else castPlusReceiver.stop()
+        val lelinkOn = AppSettings.isLelinkEnabled(this)
+        if (!lelinkOn && top.jast.miracastreceiver.util.AppSettings.isCastPlusEnabled(this)) {
+            castPlusReceiver.start()
+        } else {
+            if (lelinkOn) Timber.i("Lelink enabled: skipping Cast+ listener")
+            castPlusReceiver.stop()
+        }
+    }
+
+    private fun updateLelink() {
+        if (AppSettings.isLelinkEnabled(this)) {
+            runCatching { lelinkReceiver.start() }
+                .onFailure { Timber.e(it, "Lelink start failed (app keeps running)") }
+        } else {
+            lelinkReceiver.stop()
+        }
     }
 
     private fun advertiseMiracast() {
@@ -639,6 +681,7 @@ class CastReceiverService : Service() {
         upnpHttpServer.stop()
         googleCastReceiver.stop()
         castPlusReceiver.stop()
+        lelinkReceiver.stop()
         castPlayerBridge.stop()
 
         shutdownMiracast()

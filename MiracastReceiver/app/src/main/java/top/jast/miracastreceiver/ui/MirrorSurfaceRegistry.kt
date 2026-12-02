@@ -1,6 +1,6 @@
 package top.jast.miracastreceiver.ui
 
-internal enum class MirrorSurfaceSource { AIRPLAY, MIRACAST }
+internal enum class MirrorSurfaceSource { AIRPLAY, MIRACAST, LELINK }
 
 /** Publishes one output target with both its Activity owner and receiving protocol. */
 internal class MirrorSurfaceRegistry<T : Any> {
