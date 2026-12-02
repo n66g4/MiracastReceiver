@@ -85,6 +85,16 @@ internal object LelinkNativeVerify {
         }
     }
 
+    /** 官方 305394：point=null 为 base keygen，否则 ECDH。 */
+    fun curveScalarmult(context: Context, scalar: ByteArray, point: ByteArray?): ByteArray? {
+        if (!loaded || scalar.size != 32) return null
+        if (point != null && point.size != 32) return null
+        return runCatching { nativeCurveScalarmult(context, scalar, point) }.getOrElse {
+            Timber.w(it, "native curve scalarmult failed")
+            null
+        }
+    }
+
     @JvmStatic
     private external fun nativeVerifyType4Enc64(
         context: Context,
@@ -107,5 +117,12 @@ internal object LelinkNativeVerify {
         peerPub: ByteArray,
         ourSalt: ByteArray,
         ourPub: ByteArray,
+    ): ByteArray?
+
+    @JvmStatic
+    private external fun nativeCurveScalarmult(
+        context: Context,
+        scalar: ByteArray,
+        point: ByteArray?,
     ): ByteArray?
 }

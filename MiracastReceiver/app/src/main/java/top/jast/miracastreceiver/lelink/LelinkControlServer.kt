@@ -619,26 +619,39 @@ internal class LelinkControlServer(
             }.getOrNull()
             val sharedA = ecdh(aPub)
             val sharedB = ecdh(bPub)
+            // 门闩：官方 305394 与 BC X25519 是否同共享密钥 / 同 pub
+            val nativePub = LelinkNativeVerify.curveScalarmult(appContext, ourPriv, null)
+            val nativeShared = aPub.let { LelinkNativeVerify.curveScalarmult(appContext, ourPriv, it) }
+            val pubNativeOk = nativePub != null && nativePub.contentEquals(ourPub)
+            val sharedNativeOk = nativeShared != null && sharedA != null && nativeShared.contentEquals(sharedA)
+            if (nativeShared != null && (sharedA == null || !sharedNativeOk)) {
+                Timber.w(
+                    "Lelink setup curve mismatch bc=%s native=%s — prefer native 305394",
+                    sharedA?.toHex(8), nativeShared.toHex(8)
+                )
+                binary.shared = nativeShared
+            } else {
+                binary.shared = sharedA
+            }
             binary.peerPub = aPub
             binary.peerSalt = aSalt
-            binary.shared = sharedA
             binary.altPeerPub = bPub
             binary.altPeerSalt = bSalt
             binary.altShared = sharedB
-            // 自检：应答 ourPub 必须等于 scalarMultBase(ourPriv)
             val pubCheck = ByteArray(32)
             org.bouncycastle.math.ec.rfc7748.X25519.scalarMultBase(ourPriv, 0, pubCheck, 0)
             val pubOk = pubCheck.contentEquals(ourPub)
-            if (sharedA != null) {
+            val shared = binary.shared
+            if (shared != null) {
                 binary.setupComplete = true
                 val salt = aSalt + ourSalt
                 mirror.setEncryptKeys(
-                    LelinkCrypto.hkdfSha512(sharedA, salt, "LELINK-MIRROR-VIDEO-KEY".toByteArray(Charsets.US_ASCII), 32),
-                    LelinkCrypto.hkdfSha512(sharedA, salt, "LELINK-MIRROR-VIDEO-IV".toByteArray(Charsets.US_ASCII), 32)
+                    LelinkCrypto.hkdfSha512(shared, salt, "LELINK-MIRROR-VIDEO-KEY".toByteArray(Charsets.US_ASCII), 32),
+                    LelinkCrypto.hkdfSha512(shared, salt, "LELINK-MIRROR-VIDEO-IV".toByteArray(Charsets.US_ASCII), 32)
                 )
                 Timber.i(
-                    "Lelink setup ECDH ok pub||salt pubSelf=%s altB=%s ourPub=%s shared=%s",
-                    pubOk, sharedB != null, ourPub.toHex(8), sharedA.toHex(8)
+                    "Lelink setup ECDH ok pubSelf=%s pubNative=%s sharedNative=%s altB=%s ourPub=%s shared=%s",
+                    pubOk, pubNativeOk, sharedNativeOk, sharedB != null, ourPub.toHex(8), shared.toHex(8)
                 )
             } else {
                 Timber.w("Lelink setup ECDH failed for layout A pubSelf=%s", pubOk)

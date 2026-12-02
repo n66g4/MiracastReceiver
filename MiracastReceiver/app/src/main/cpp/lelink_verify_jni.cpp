@@ -19,6 +19,16 @@
 #define LELINK_LAYOUT_EXTRACT_OFF 0x307884u
 /** Ed25519 keygen：2FF4B0(pub32, priv64, seed32)；priv=SHA512(seed) 钳位。 */
 #define LELINK_ED25519_KEYGEN_OFF 0x2ff4b0u
+/** X25519-style：305394(out32, scalar32, point32|nullptr=base)。 */
+#define LELINK_CURVE_OFF 0x305394u
+/** Ed25519 verify：305024(sig64, msg, len, pub32) → bool。 */
+#define LELINK_ED25519_VERIFY_OFF 0x305024u
+/** KDF：3075D8(ikm, ikmLen, label, labelLen, out, outLen)。 */
+#define LELINK_KDF_OFF 0x3075d8u
+#define LELINK_AES_NEW_OFF 0x2f8188u
+#define LELINK_AES_SETKEY_OFF 0x2f8f68u
+#define LELINK_AES_CRYPT_OFF 0x2f9108u
+#define LELINK_AES_FREE_OFF 0x2f819eu
 /** FUN_0031406e(layout, param_3)：128B session 布局，非 0x40。 */
 #define LELINK_LAYOUT_LEN 0x80
 
@@ -45,6 +55,14 @@ using lelink_handshake_identity_fn = int (*)(void *session, void *proof64, void 
 using lelink_layout_extract_fn = int (*)(void *session, void *out32);
 /** 2FF4B0(pub_out32, priv_out64, seed32) */
 using lelink_ed25519_keygen_fn = void (*)(void *pub32, void *priv64, void *seed32);
+using lelink_curve_fn = void (*)(void *out32, void *scalar32, void *point32);
+using lelink_ed25519_verify_fn = int (*)(void *sig64, void *msg, int len, void *pub32);
+using lelink_kdf_fn = int (*)(void *ikm, int ikmLen, void *label, int labelLen, void *out,
+                              int outLen);
+using lelink_aes_new_fn = void *(*)();
+using lelink_aes_setkey_fn = void (*)(void *ctx, void *key, unsigned keyBits);
+using lelink_aes_crypt_fn = int (*)(void *ctx, int mode, int len, void *iv, void *in, void *out);
+using lelink_aes_free_fn = void (*)(void *ctx);
 
 static uintptr_t thumb_addr(uintptr_t base, uintptr_t offset) {
     return base + offset + 1u;
@@ -471,9 +489,71 @@ Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeVerifyType4Enc64(
     log_hex("enc64", enc64, 64);
     dump_p0_session("post_3078d4", session, sharedL, layout);
     __android_log_print(ANDROID_LOG_INFO, TAG, "%s OK native-3078d4", P0_TAG);
+
+    /* 门闩：本地用 SIGNATURE 密钥解开 enc64，再 305024(ourPub) 自检。 */
+    {
+        alignas(16) uint8_t sigKey[16], sigIv[16], sigPlain[64], msg[64];
+        auto kdf = reinterpret_cast<lelink_kdf_fn>(thumb_addr(g_liblelink_base, LELINK_KDF_OFF));
+        const char *lk = "LELINK-VERIFY_SIGNATURE-KEY";
+        const char *ln = "LELINK-VERIFY-SIGNATURE-NONCE";
+        int kOk = kdf(session + 0x100, 32, const_cast<char *>(lk), 27, sigKey, 16);
+        int nOk = kdf(session + 0x100, 32, const_cast<char *>(ln), 29, sigIv, 16);
+        alignas(16) uint8_t aesCtx[280];
+        auto aesNew = reinterpret_cast<lelink_aes_new_fn>(
+                thumb_addr(g_liblelink_base, LELINK_AES_NEW_OFF));
+        auto aesSet = reinterpret_cast<lelink_aes_setkey_fn>(
+                thumb_addr(g_liblelink_base, LELINK_AES_SETKEY_OFF));
+        auto aesCrypt = reinterpret_cast<lelink_aes_crypt_fn>(
+                thumb_addr(g_liblelink_base, LELINK_AES_CRYPT_OFF));
+        auto aesFree = reinterpret_cast<lelink_aes_free_fn>(
+                thumb_addr(g_liblelink_base, LELINK_AES_FREE_OFF));
+        std::memset(aesCtx, 0, sizeof(aesCtx));
+        // 2F8188 就地初始化 ctx（R0=buf），与 307BA0 一致
+        reinterpret_cast<void (*)(void *)>(thumb_addr(g_liblelink_base, LELINK_AES_NEW_OFF))(aesCtx);
+        (void) aesNew;
+        aesSet(aesCtx, sigKey, 128);
+        alignas(16) uint8_t iv[16];
+        std::memcpy(iv, sigIv, 16);
+        std::memcpy(sigPlain, enc64, 64);
+        aesCrypt(aesCtx, 0, 64, iv, enc64, sigPlain);
+        aesFree(aesCtx);
+        std::memcpy(msg, session + 0xc0, 64);
+        auto ver = reinterpret_cast<lelink_ed25519_verify_fn>(
+                thumb_addr(g_liblelink_base, LELINK_ED25519_VERIFY_OFF));
+        int selfOk = (kOk && nOk) ? ver(sigPlain, msg, 64, session + 0x40) : 0;
+        __android_log_print(
+                ANDROID_LOG_INFO, TAG, "%s selfVerify=%d kdf=%d/%d plainHead=%02x%02x",
+                P0_TAG, selfOk, kOk, nOk, sigPlain[0], sigPlain[1]);
+        log_hex("self_sig", sigPlain, 64);
+    }
+
     jbyteArray result = env->NewByteArray(96);
     env->SetByteArrayRegion(result, 0, 32, reinterpret_cast<jbyte *>(prefix32));
     env->SetByteArrayRegion(result, 32, 64, reinterpret_cast<jbyte *>(enc64));
     __android_log_print(ANDROID_LOG_INFO, TAG, "verify type4 m2=96B via 307884||3078D4");
+    return result;
+}
+
+/** 官方 305394：point==null 时对 base 做 keygen；否则 ECDH。 */
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeCurveScalarmult(
+        JNIEnv *env, jclass /*clazz*/, jobject context, jbyteArray scalar, jbyteArray pointOrNull) {
+    if (!ensure_liblelink(env, context)) return nullptr;
+    if (env->GetArrayLength(scalar) < 32) return nullptr;
+    jbyte *pScalar = env->GetByteArrayElements(scalar, nullptr);
+    alignas(16) uint8_t out[32], sc[32], pt[32];
+    std::memcpy(sc, pScalar, 32);
+    env->ReleaseByteArrayElements(scalar, pScalar, JNI_ABORT);
+    void *pointArg = nullptr;
+    if (pointOrNull != nullptr && env->GetArrayLength(pointOrNull) >= 32) {
+        jbyte *pPt = env->GetByteArrayElements(pointOrNull, nullptr);
+        std::memcpy(pt, pPt, 32);
+        env->ReleaseByteArrayElements(pointOrNull, pPt, JNI_ABORT);
+        pointArg = pt;
+    }
+    auto curve = reinterpret_cast<lelink_curve_fn>(thumb_addr(g_liblelink_base, LELINK_CURVE_OFF));
+    curve(out, sc, pointArg);
+    jbyteArray result = env->NewByteArray(32);
+    env->SetByteArrayRegion(result, 0, 32, reinterpret_cast<jbyte *>(out));
     return result;
 }
