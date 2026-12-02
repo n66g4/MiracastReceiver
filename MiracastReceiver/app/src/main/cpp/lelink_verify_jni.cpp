@@ -68,6 +68,28 @@ static uintptr_t thumb_addr(uintptr_t base, uintptr_t offset) {
     return base + offset + 1u;
 }
 
+/** Ed25519 群阶 L（小端）。 */
+static const uint8_t ED25519_L[32] = {
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2,
+        0xde, 0xf9, 0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+};
+
+/**
+ * XEdDSA 符号位归一：手机侧 mont→ed 通常固定 sign=0。
+ * 若 2FF4B0 得到的 edPub 符号位为 1，清掉并把标量改为 L-a（x_pk 的 u 坐标不变）。
+ */
+static void xed25519_normalize(uint8_t edPub[32], uint8_t priv64[64]) {
+    if ((edPub[31] & 0x80u) == 0) return;
+    edPub[31] = static_cast<uint8_t>(edPub[31] & 0x7fu);
+    unsigned borrow = 0;
+    for (int i = 0; i < 32; i++) {
+        unsigned sub = static_cast<unsigned>(ED25519_L[i]) - priv64[i] - borrow;
+        priv64[i] = static_cast<uint8_t>(sub & 0xffu);
+        borrow = (sub >> 8) & 1u;
+    }
+}
+
 static void log_hex(const char *field, const uint8_t *buf, size_t len) {
     if (buf == nullptr || len == 0) return;
     char line[520];
@@ -210,6 +232,11 @@ void pack_session_pre_identity(
         auto keygen = reinterpret_cast<lelink_ed25519_keygen_fn>(
                 thumb_addr(g_liblelink_base, LELINK_ED25519_KEYGEN_OFF));
         keygen(session + 0x40, session + 0x00, const_cast<uint8_t *>(ourPriv));
+        int signBefore = (session[0x40 + 31] >> 7) & 1;
+        xed25519_normalize(session + 0x40, session + 0x00);
+        __android_log_print(
+                ANDROID_LOG_INFO, TAG, "%s ed_sign_bit=%d normalized=%d", P0_TAG, signBefore,
+                signBefore);
     }
     std::memcpy(session + 0x60, peerPub, 32);
     if (ourSalt != nullptr) {
@@ -563,6 +590,11 @@ Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeEd25519Keygen(
     auto keygen = reinterpret_cast<lelink_ed25519_keygen_fn>(
             thumb_addr(g_liblelink_base, LELINK_ED25519_KEYGEN_OFF));
     keygen(edPub, edPriv, seed);
+    int signBefore = (edPub[31] >> 7) & 1;
+    xed25519_normalize(edPub, edPriv);
+    __android_log_print(
+            ANDROID_LOG_INFO, TAG, "%s keygen ed_sign_bit=%d normalized=%d", P0_TAG, signBefore,
+            signBefore);
     jbyteArray result = env->NewByteArray(96);
     env->SetByteArrayRegion(result, 0, 32, reinterpret_cast<jbyte *>(edPub));
     env->SetByteArrayRegion(result, 32, 64, reinterpret_cast<jbyte *>(edPriv));
