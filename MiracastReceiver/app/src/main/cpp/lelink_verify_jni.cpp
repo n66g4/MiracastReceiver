@@ -196,9 +196,9 @@ bool ensure_liblelink(JNIEnv *env, jobject context) {
 
 /**
  * 填 30769C 前字段。
- * 304F5C：round1 吸 +0x20（priv64 高半），a4=+0x40 进 H(R||pk||m)，
- * 300ECC 用 session 基址取标量。必须与 2FF4B0 产出的 Ed25519 pub 一致；
- * 不可再用 X25519 setup pub 覆盖 +0x40（会导致 selfVerify=0）。
+ * 实机 self64=1 证明 3078D4 签的是 session+0xc0 前 64B；
+ * 但 selfSetupPub=0：手机验签用的是 setup 下发的 X25519 ourPub，不是 2FF4B0 的 Ed pub。
+ * 因此 +0x40 必须 = setup ourPub；+0x00/+0x20 放 ourPriv（供 304F5C/300ECC）。
  * +0x60 仍绑 peer setup pub（30769C memcmp）。
  */
 void pack_session_pre_identity(
@@ -207,33 +207,27 @@ void pack_session_pre_identity(
         const uint8_t *ourPub) {
     std::memset(session, 0, sessionLen);
     if (sessionLen < 0x238) return;
-    alignas(16) uint8_t seed[32];
     if (ourPriv != nullptr) {
-        std::memcpy(seed, ourPriv, 32);
-    } else {
-        FILE *ur = fopen("/dev/urandom", "rb");
-        if (ur != nullptr) {
-            fread(seed, 1, 32, ur);
-            fclose(ur);
-        } else {
-            std::memset(seed, 0, sizeof(seed));
-        }
+        // 304F5C round1 吸 +0x20；300ECC 从 session 基址取标量 → 两半都填 ourPriv
+        std::memcpy(session + 0x00, ourPriv, 32);
+        std::memcpy(session + 0x20, ourPriv, 32);
     }
-    auto keygen = reinterpret_cast<lelink_ed25519_keygen_fn>(
-            thumb_addr(g_liblelink_base, LELINK_ED25519_KEYGEN_OFF));
-    alignas(16) uint8_t edPubTmp[32];
-    // 2FF4B0(edPub@+0x40, priv64@+0, seed=ourPriv)：与 307478 身份块同构
-    keygen(edPubTmp, session + 0x00, seed);
-    std::memcpy(session + 0x40, edPubTmp, 32);
+    if (ourPub != nullptr) {
+        std::memcpy(session + 0x40, ourPub, 32);
+    } else if (ourPriv != nullptr) {
+        // 无 setup pub 时退回 2FF4B0(seed=ourPriv)
+        auto keygen = reinterpret_cast<lelink_ed25519_keygen_fn>(
+                thumb_addr(g_liblelink_base, LELINK_ED25519_KEYGEN_OFF));
+        alignas(16) uint8_t edPubTmp[32];
+        keygen(edPubTmp, session + 0x00, const_cast<uint8_t *>(ourPriv));
+        std::memcpy(session + 0x40, edPubTmp, 32);
+    }
     std::memcpy(session + 0x60, peerPub, 32);
     if (ourSalt != nullptr) {
         std::memcpy(session + 0x80, ourSalt, 32);
     }
     *reinterpret_cast<uint32_t *>(session + 0x120) = 0u;
-    log_hex("sign_a4_edPub", session + 0x40, 32);
-    if (ourPub != nullptr) {
-        log_hex("setup_x25519_pub", ourPub, 32);
-    }
+    log_hex("sign_a4_setupPub", session + 0x40, 32);
 }
 
 void build_layout128(
@@ -490,7 +484,7 @@ Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeVerifyType4Enc64(
     dump_p0_session("post_3078d4", session, sharedL, layout);
     __android_log_print(ANDROID_LOG_INFO, TAG, "%s OK native-3078d4", P0_TAG);
 
-    /* 门闩：3078D4 签的是 session+0xc0..0xff（128B）；pk 为 +0x40 Ed25519。 */
+    /* 门闩：实机证明 msg=session+0xc0 前 64B；pk 应对齐 setup ourPub。 */
     {
         alignas(16) uint8_t sigKey[16], sigIv[16], sigPlain[64], msg[128];
         auto kdf = reinterpret_cast<lelink_kdf_fn>(thumb_addr(g_liblelink_base, LELINK_KDF_OFF));
@@ -520,16 +514,13 @@ Java_top_jast_miracastreceiver_lelink_LelinkNativeVerify_nativeVerifyType4Enc64(
         std::memcpy(msg, session + 0xc0, 128);
         auto ver = reinterpret_cast<lelink_ed25519_verify_fn>(
                 thumb_addr(g_liblelink_base, LELINK_ED25519_VERIFY_OFF));
-        int selfOk = (kOk && nOk) ? ver(sigPlain, msg, 128, session + 0x40) : 0;
         int self64 = (kOk && nOk) ? ver(sigPlain, msg, 64, session + 0x40) : 0;
-        int selfSetup = 0;
-        if (kOk && nOk) {
-            selfSetup = ver(sigPlain, msg, 128, ourPubL);
-        }
+        int self128 = (kOk && nOk) ? ver(sigPlain, msg, 128, session + 0x40) : 0;
+        int selfSetup64 = (kOk && nOk) ? ver(sigPlain, msg, 64, ourPubL) : 0;
         __android_log_print(
                 ANDROID_LOG_INFO, TAG,
-                "%s selfVerify=%d self64=%d selfSetupPub=%d kdf=%d/%d plainHead=%02x%02x",
-                P0_TAG, selfOk, self64, selfSetup, kOk, nOk, sigPlain[0], sigPlain[1]);
+                "%s self64=%d self128=%d selfSetup64=%d kdf=%d/%d plainHead=%02x%02x",
+                P0_TAG, self64, self128, selfSetup64, kOk, nOk, sigPlain[0], sigPlain[1]);
         log_hex("self_sig", sigPlain, 64);
     }
 
